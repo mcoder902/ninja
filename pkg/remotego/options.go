@@ -95,7 +95,11 @@ type clientConfig struct {
 // defaults, before any ClientOption is applied.
 func defaultConfig() *clientConfig {
 	return &clientConfig{
-		DialTimeout:           10 * time.Second,
+		// GOP-PATCH (2026-12-05): fast-fail dial default — unreachable or
+		// firewalled hosts must not block a worker for 10s; protocol
+		// handshakes keep their own (larger) deadlines via SetDeadline.
+		// Override anytime with WithDialTimeout.
+		DialTimeout:           3 * time.Second,
 		HandshakeTimeout:      10 * time.Second,
 		AuthTimeout:           15 * time.Second,
 		Retries:               0,
@@ -104,7 +108,7 @@ func defaultConfig() *clientConfig {
 		RetryJitter:           0.2,
 		MaxConcurrency:        0,
 		ResultBufferSize:      64,
-		TCPKeepAlive:          30 * time.Second,
+		TCPKeepAlive:          15 * time.Second,
 		NoDelay:               true,
 		InsecureSkipTLSVerify: true, // برای پروتکل‌های مثل RDP این مقدار باید پیش‌فرض true باشد
 	}

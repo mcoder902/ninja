@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -52,6 +53,11 @@ const (
 )
 
 var ntlmVersionBytes = []byte{0x0a, 0x00, 0x63, 0x45, 0x00, 0x00, 0x00, 0x0f}
+
+// GOP-PATCH (2026-12-05): استخر بافرهای blob برای حذف تخصیص هر تلاشِ NTLM
+var blobBufferPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
 
 func GenerateNTLMNegotiate() []byte {
 	buf := make([]byte, 40)
@@ -220,7 +226,12 @@ func GenerateNTLMAuthenticate(type1 []byte, domain, user, password string, ch *N
 		timestampBytes = b[:]
 	}
 
-	var blob bytes.Buffer
+	// GOP-PATCH (2026-12-05): بافر blob از استخر — هر احراز هویت NTLM قبلاً
+	// یک bytes.Buffer تازه تخصیص می‌داد؛ ntChallengeResp در ادامه کپی مستقل
+	// می‌شود، پس بازگرداندن بافر به استخر امن است.
+	blob := blobBufferPool.Get().(*bytes.Buffer)
+	blob.Reset()
+	defer blobBufferPool.Put(blob)
 	blob.Write([]byte{0x01, 0x01, 0x00, 0x00})
 	blob.Write([]byte{0x00, 0x00, 0x00, 0x00})
 	blob.Write(timestampBytes)

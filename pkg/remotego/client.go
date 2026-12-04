@@ -100,6 +100,13 @@ func (c *Client) dialTCP(ctx context.Context, t Target) (net.Conn, error) {
 	}
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(c.cfg.NoDelay)
+		// GOP-PATCH (2026-12-05): short-lived scanner sockets close with
+		// SetLinger(0) so the kernel sends an immediate RST instead of
+		// accumulating thousands of TIME_WAIT entries (port exhaustion
+		// at high PPS). Pending-data loss is acceptable for probe/auth
+		// lifecycles; interactive sessions complete their exchanges
+		// before Close.
+		_ = tc.SetLinger(0)
 	}
 	return conn, nil
 }

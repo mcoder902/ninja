@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -203,6 +204,17 @@ func writeTSRequest(w io.Writer, req tsRequestOut) error {
 // در pdu.go تا یک سرور مخرب نتواند تخصیص حافظه‌ی نامحدود تحمیل کند.
 const maxTSRequestLength = 65535
 
+// GOP-PATCH (2026-12-05): بافر بدنه‌ی TSRequest از استخر می‌آید — هر تلاش
+// CredSSP قبلاً دو تخصیصِ بدنه+چسباندنِ هدر داشت؛ حالا هدر داخل خودِ بافرِ
+// استخری خوانده می‌شود و بعد از Unmarshal (که کپی مستقل می‌سازد) پس داده
+// می‌شود. GC per-attempt به‌شدت کم می‌شود.
+var tsRequestBodyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, maxTSRequestLength)
+		return &b
+	},
+}
+
 func readTSRequest(r io.Reader) (*tsRequestIn, error) {
 	var tag [2]byte
 	if _, err := io.ReadFull(r, tag[:]); err != nil {
@@ -212,8 +224,7 @@ func readTSRequest(r io.Reader) (*tsRequestIn, error) {
 		return nil, fmt.Errorf("credssp: expected ASN.1 sequence (0x30), got 0x%02X", tag[0])
 	}
 	var length int
-	header := []byte{tag[0], tag[1]}
-
+	headerLen := 2
 	if tag[1] < 0x80 {
 		length = int(tag[1])
 	} else {
@@ -221,14 +232,7 @@ func readTSRequest(r io.Reader) (*tsRequestIn, error) {
 		if numBytes > 4 {
 			return nil, fmt.Errorf("credssp: invalid ASN.1 length")
 		}
-		lenBuf := make([]byte, numBytes)
-		if _, err := io.ReadFull(r, lenBuf); err != nil {
-			return nil, err
-		}
-		header = append(header, lenBuf...)
-		for _, b := range lenBuf {
-			length = (length << 8) | int(b)
-		}
+		headerLen += numBytes
 	}
 
 	// سقف امن: مانع تخصیص حافظه‌ی عظیم در برابر طول غیرواقعی از سرور مخرب
@@ -236,15 +240,33 @@ func readTSRequest(r io.Reader) (*tsRequestIn, error) {
 		return nil, fmt.Errorf("credssp: implausible TSRequest length %d", length)
 	}
 
-	body := make([]byte, length)
-	if _, err := io.ReadFull(r, body); err != nil {
+	pbufp := tsRequestBodyPool.Get().(*[]byte)
+	buf := (*pbufp)[:headerLen+length]
+	buf[0], buf[1] = tag[0], tag[1]
+	if headerLen > 2 {
+		if _, err := io.ReadFull(r, buf[2:headerLen]); err != nil {
+			tsRequestBodyPool.Put(pbufp)
+			return nil, err
+		}
+		for i := 2; i < headerLen; i++ {
+			length = (length << 8) | int(buf[i])
+		}
+		if length > maxTSRequestLength { // طول واقعی بعد از خواندن چندبایتی
+			tsRequestBodyPool.Put(pbufp)
+			return nil, fmt.Errorf("credssp: implausible TSRequest length %d", length)
+		}
+	}
+	if _, err := io.ReadFull(r, buf[headerLen:headerLen+length]); err != nil {
+		tsRequestBodyPool.Put(pbufp)
 		return nil, err
 	}
 
-	fullPDU := append(header, body...)
 	var req tsRequestIn
-	if _, err := asn1.Unmarshal(fullPDU, &req); err != nil {
+	// asn1.Unmarshal مقدارهای فیلدها را کپی می‌کند؛ پس دادن بافر به استخر امن است
+	if _, err := asn1.Unmarshal(buf, &req); err != nil {
+		tsRequestBodyPool.Put(pbufp)
 		return nil, err
 	}
+	tsRequestBodyPool.Put(pbufp)
 	return &req, nil
 }
